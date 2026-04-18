@@ -1,0 +1,279 @@
+// ═══════════════════════════════════════════════════════════════════
+// RQK-QQE-VolDivergence Strategy
+// Rational Quadratic Kernel noise smoothing + QQE trend + Vol div
+// ═══════════════════════════════════════════════════════════════════
+//@version=5
+strategy("RQK-QQE-VolDivergence", overlay=false, 
+     default_qty_type=strategy.percent_of_equity, default_qty_value=100,
+     initial_capital=10000, commission_type=strategy.commission.percent,
+     commission_value=0.075, slippage=1, calc_on_every_tick=false)
+
+// ─────────────────────────────────────────────────────────────────
+// INPUTS
+// ─────────────────────────────────────────────────────────────────
+
+// RQK Smoothing
+grp_rk = "═══ RQK Noise Filter ═══"
+rk_length    = input.float(8.0, "Bandwidth (h)", minval=1.0, maxval=50.0, step=0.5, group=grp_rk,
+              tooltip="Smoothing window. Higher = smoother but more lag. 5-20 typical.")
+rk_alpha     = input.float(5.0, "Relative Weighting (α)", minval=0.5, maxval=50.0, step=0.5, group=grp_rk,
+              tooltip="Weight decay shape. Low α = heavy tails (robust to outliers). α→∞ = Gaussian.")
+rk_lookback  = input.int(100, "Lookback", minval=20, maxval=500, step=10, group=grp_rk)
+
+// QQE Trend Following
+grp_qqe = "═══ QQE Trend ═══"
+qqe_rsi_len  = input.int(14, "RSI Length", minval=2, maxval=50, group=grp_qqe)
+qqe_sf       = input.int(5, "RSI Smoothing Factor", minval=1, maxval=20, group=grp_qqe,
+              tooltip="EMA smoothing of RSI. Higher = smoother trend signals.")
+qqe_factor   = input.float(4.236, "QQE Factor", minval=1.0, maxval=10.0, step=0.1, group=grp_qqe,
+              tooltip="Multiplier for ATR-based trailing stop. Higher = wider stops = fewer whipsaws.")
+qqe_threshold = input.int(3, "QQE Threshold", minval=1, maxval=10, group=grp_qqe,
+               tooltip="Bollinger band width for trend confirmation. 3 = standard QQE.")
+
+// Volatility Divergence
+grp_vol = "═══ Volatility Divergence ═══"
+vol_atr_len  = input.int(14, "ATR Length", minval=5, maxval=50, group=grp_vol)
+vol_bb_len   = input.int(20, "BB Length", minval=10, maxval=50, group=grp_vol)
+vol_bb_mult  = input.float(2.0, "BB Multiplier", minval=1.0, maxval=4.0, step=0.1, group=grp_vol)
+vol_lookback = input.int(20, "Divergence Lookback", minval=5, maxval=50, group=grp_vol)
+
+// Strategy Settings
+grp_strat = "═══ Strategy ═══"
+src        = input.source(close, "Source")
+use_long   = input.bool(true, "Enable Longs", group=grp_strat)
+use_short  = input.bool(true, "Enable Shorts", group=grp_strat)
+sl_atr_mul = input.float(2.0, "Stop Loss (ATR ×)", minval=0.5, maxval=5.0, step=0.1, group=grp_strat)
+tp_atr_mul = input.float(3.0, "Take Profit (ATR ×)", minval=1.0, maxval=10.0, step=0.1, group=grp_strat)
+trail_atr  = input.float(1.5, "Trailing Stop (ATR ×)", minval=0.5, maxval=5.0, step=0.1, group=grp_strat)
+
+// ─────────────────────────────────────────────────────────────────
+// LAYER 1: RATIONAL QUADRATIC KERNEL SMOOTHING
+// ─────────────────────────────────────────────────────────────────
+// K(x,y) = (1 + ||x-y||² / (2αh²))^(-α)
+
+rqk_weight(dist, h, a) =>
+    pow(1 + dist / (2.0 * a * h * h), -a)
+
+rqk_smooth(src_val, h, a, lb) =>
+    sum_w = 0.0
+    sum_v = 0.0
+    for i = 0 to lb - 1
+        dist = i * i  // squared bar distance
+        w = rqk_weight(dist, h, a)
+        sum_w += w
+        sum_v += w * src_val[i]
+    sum_w > 0 ? sum_v / sum_w : src_val
+
+// Apply RQK to price source
+price_smoothed = rqk_smooth(src, rk_length, rk_alpha, rk_lookback)
+
+// Also smooth RSI raw values with RQK for cleaner QQE
+raw_rsi = ta.rsi(src, qqe_rsi_len)
+rsi_smoothed = rqk_smooth(raw_rsi, rk_length / 2.0, rk_alpha, int(rk_lookback / 2))
+
+// ─────────────────────────────────────────────────────────────────
+// LAYER 2: QQE TREND FOLLOWING
+// ─────────────────────────────────────────────────────────────────
+// QQE = RSI smoothed with EMA, then Wilder's smoothing for trailing stops
+
+// Step 1: RSI smoothed with short EMA
+qqe_rsi_ma = ta.ema(raw_rsi, qqe_sf)
+
+// Step 2: Absolute RSI change for ATR-like trailing band
+qqe_rsi_ma_prev = nz(qqe_rsi_ma[1], qqe_rsi_ma)
+qqe_atr_rsi = math.abs(qqe_rsi_ma - qqe_rsi_ma_prev)
+
+// Step 3: Wilder's smoothing of RSI ATR (equivalent to EMA with alpha=1/length)
+qqe_atr_smoothed = ta.ema(qqe_atr_rsi, qqe_rsi_len * 2 - 1)
+
+// Step 4: Dynamic trailing band
+qqe_band = qqe_atr_smoothed * qqe_factor
+
+// Step 5: QQE trailing stops (Darvas-style)
+var float qqe_fast_atr_up = na
+var float qqe_fast_atr_dn = na
+var float qqe_fast_atr_up_prev = na
+var float qqe_fast_atr_dn_prev = na
+
+qqe_fast_atr_up_prev := nz(qqe_fast_atr_up[1], 0.0)
+qqe_fast_atr_dn_prev := nz(qqe_fast_atr_dn[1], 0.0)
+
+new_up = qqe_rsi_ma - qqe_band
+new_dn = qqe_rsi_ma + qqe_band
+
+qqe_fast_atr_up := qqe_rsi_ma[1] > qqe_fast_atr_up_prev and qqe_rsi_ma > qqe_fast_atr_up_prev ?
+                  math.max(qqe_fast_atr_up_prev, new_up) : new_up
+qqe_fast_atr_dn := qqe_rsi_ma[1] < qqe_fast_atr_dn_prev and qqe_rsi_ma < qqe_fast_atr_dn_prev ?
+                  math.min(qqe_fast_atr_dn_prev, new_dn) : new_dn
+
+// Step 6: QQE trend direction
+var int qqe_trend = 0
+qqe_trend := qqe_rsi_ma > qqe_fast_atr_dn[1] ? 1 :
+            qqe_rsi_ma < qqe_fast_atr_up[1] ? -1 : nz(qqe_trend[1], 0)
+
+// Step 7: QQE histogram (RSI - 50 filtered by Bollinger)
+qqe_bb = ta.sma(qqe_rsi_ma, qqe_rsi_len)
+qqe_bb_dev = ta.stdev(qqe_rsi_ma, qqe_rsi_len) * qqe_threshold
+qqe_hist = (qqe_rsi_ma - 50) / 5  // Normalized -10 to +10 range
+
+// QQE signal: trend flip confirmed by histogram
+qqe_bullish = qqe_trend == 1 and qqe_trend[1] != 1
+qqe_bearish = qqe_trend == -1 and qqe_trend[1] != -1
+
+// ─────────────────────────────────────────────────────────────────
+// LAYER 3: VOLATILITY DIVERGENCE
+// ─────────────────────────────────────────────────────────────────
+// Detect when price and volatility diverge:
+//   - Bullish: Price makes lower low but ATR decreasing (sellers exhausted)
+//   - Bearish: Price makes higher high but ATR decreasing (buyers exhausted)
+
+atr_val = ta.atr(vol_atr_len)
+atr_sma = ta.sma(atr_val, vol_lookback)
+
+// Bollinger Band width as volatility proxy
+bb_basis = ta.sma(src, vol_bb_len)
+bb_dev = ta.stdev(src, vol_bb_len) * vol_bb_mult
+bb_upper = bb_basis + bb_dev
+bb_lower = bb_basis - bb_dev
+bb_width = (bb_upper - bb_lower) / bb_basis * 100  // % width
+bb_width_sma = ta.sma(bb_width, vol_lookback)
+
+// Volatility regime: expanding vs contracting
+vol_expanding = atr_val > atr_sma and bb_width > bb_width_sma
+vol_contracting = atr_val < atr_sma and bb_width < bb_width_sma
+
+// Price structure: highs and lows over lookback
+highest_high = ta.highest(high, vol_lookback)
+lowest_low = ta.lowest(low, vol_lookback)
+
+// DIVERGENCE: Price makes new extreme but volatility is contracting
+// Bullish divergence: lower low in price + lower ATR (selling exhaustion)
+price_lower_low = low <= lowest_low[1]
+atr_lower = atr_val < atr_val[1]
+vol_bullish_div = price_lower_low and atr_lower and vol_contracting
+
+// Bearish divergence: higher high in price + lower ATR (buying exhaustion)  
+price_higher_high = high >= highest_high[1]
+vol_bearish_div = price_higher_high and atr_lower and vol_contracting
+
+// Secondary signal: Vol expansion confirms trend
+vol_trend_confirm_bull = vol_expanding and close > bb_basis
+vol_trend_confirm_bear = vol_expanding and close < bb_basis
+
+// ─────────────────────────────────────────────────────────────────
+// SIGNAL FUSION
+// ─────────────────────────────────────────────────────────────────
+// Three-layer confirmation for high-probability entries
+
+// LONG: QQE bullish trend + (vol divergence OR vol trend confirmation)
+long_signal = qqe_bullish and (vol_bullish_div or vol_trend_confirm_bull) and use_long
+
+// SHORT: QQE bearish trend + (vol divergence OR vol trend confirmation)  
+short_signal = qqe_bearish and (vol_bearish_div or vol_trend_confirm_bear) and use_short
+
+// Filter: only trade in direction of RQK-smoothed trend
+rqk_bullish = price_smoothed > price_smoothed[1]
+rqk_bearish = price_smoothed < price_smoothed[1]
+
+long_entry  = long_signal and rqk_bullish
+short_entry = short_signal and rqk_bearish
+
+// ─────────────────────────────────────────────────────────────────
+// RISK MANAGEMENT
+// ─────────────────────────────────────────────────────────────────
+
+atr_sl = ta.atr(14)
+
+if long_entry
+    sl_price = close - atr_sl * sl_atr_mul
+    tp_price = close + atr_sl * tp_atr_mul
+    strategy.entry("Long", strategy.long)
+    strategy.exit("Long TP/SL", "Long", stop=sl_price, limit=tp_price, 
+                  trail_points=atr_sl * trail_atr / syminfo.mintick,
+                  trail_offset=atr_sl * trail_atr / syminfo.mintick)
+
+if short_entry
+    sl_price = close + atr_sl * sl_atr_mul
+    tp_price = close - atr_sl * tp_atr_mul
+    strategy.entry("Short", strategy.short)
+    strategy.exit("Short TP/SL", "Short", stop=sl_price, limit=tp_price,
+                  trail_points=atr_sl * trail_atr / syminfo.mintick,
+                  trail_offset=atr_sl * trail_atr / syminfo.mintick)
+
+// ─────────────────────────────────────────────────────────────────
+// PLOTTING
+// ─────────────────────────────────────────────────────────────────
+
+// Main panel: QQE trend + histogram
+plot(qqe_hist, "QQE Histogram", color=qqe_trend == 1 ? color.new(color.green, 30) : 
+                                      qqe_trend == -1 ? color.new(color.red, 30) : 
+                                      color.new(color.gray, 50), style=plot.style_columns)
+hline(0, "Zero Line", color=color.gray, linestyle=hline.style_dotted)
+hline(3, "Overbought", color=color.red, linestyle=hline.style_dashed)
+hline(-3, "Oversold", color=color.green, linestyle=hline.style_dashed)
+
+// QQE trailing stops
+plot(qqe_fast_atr_up, "QQE Trail Up", color=color.green, linewidth=1)
+plot(qqe_fast_atr_dn, "QQE Trail Down", color=color.red, linewidth=1)
+
+// Vol divergence markers
+plotshape(vol_bullish_div, "Bullish Vol Div", shape.diamond, location.bottom, 
+          color=color.lime, size=size.small)
+plotshape(vol_bearish_div, "Bearish Vol Div", shape.diamond, location.top,
+          color=color.fuchsia, size=size.small)
+
+// Signal arrows
+plotshape(long_entry, "LONG", shape.triangleup, location.bottom, 
+          color=color.green, size=size.normal, text="LONG")
+plotshape(short_entry, "SHORT", shape.triangledown, location.top,
+          color=color.red, size=size.normal, text="SHORT")
+
+// Background: trend color
+bgcolor(qqe_trend == 1 ? color.new(color.green, 92) : 
+        qqe_trend == -1 ? color.new(color.red, 92) : na)
+
+// ─────────────────────────────────────────────────────────────────
+// OVERLAY PLOTS (price panel)
+// ─────────────────────────────────────────────────────────────────
+
+plot(price_smoothed, "RQK Smoothed", color=color.new(color.blue, 0), linewidth=2)
+plot(bb_upper, "BB Upper", color=color.new(color.orange, 60))
+plot(bb_lower, "BB Lower", color=color.new(color.orange, 60))
+plot(bb_basis, "BB Basis", color=color.new(color.orange, 80))
+
+// ─────────────────────────────────────────────────────────────────
+// INFO TABLE
+// ─────────────────────────────────────────────────────────────────
+
+var table info = table.new(position.top_right, 2, 7, bgcolor=color.new(color.black, 80))
+
+if barstate.islast
+    trend_text = qqe_trend == 1 ? "BULLISH" : qqe_trend == -1 ? "BEARISH" : "NEUTRAL"
+    trend_col  = qqe_trend == 1 ? color.green : qqe_trend == -1 ? color.red : color.gray
+    vol_text   = vol_expanding ? "EXPANDING" : vol_contracting ? "CONTRACTING" : "NEUTRAL"
+    
+    table.cell(info, 0, 0, "RQK α/h", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 0, str.tostring(rk_alpha, "#.#") + "/" + str.tostring(rk_length, "#.#"), 
+               text_color=color.white, text_size=size.small)
+    table.cell(info, 0, 1, "QQE Trend", text_color=trend_col, text_size=size.small)
+    table.cell(info, 1, 1, trend_text, text_color=trend_col, text_size=size.small)
+    table.cell(info, 0, 2, "Vol Regime", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 2, vol_text, text_color=color.white, text_size=size.small)
+    table.cell(info, 0, 3, "ATR", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 3, str.tostring(atr_val, "#.####"), text_color=color.white, text_size=size.small)
+    table.cell(info, 0, 4, "BB Width%", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 4, str.tostring(bb_width, "#.##"), text_color=color.white, text_size=size.small)
+    table.cell(info, 0, 5, "QQE RSI", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 5, str.tostring(qqe_rsi_ma, "#.#"), text_color=color.white, text_size=size.small)
+    table.cell(info, 0, 6, "Vol Div", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 6, vol_bullish_div ? "BULL" : vol_bearish_div ? "BEAR" : "NONE",
+               text_color=color.white, text_size=size.small)
+
+// ─────────────────────────────────────────────────────────────────
+// ALERTS
+// ─────────────────────────────────────────────────────────────────
+
+alertcondition(long_entry, "RQK-QQE Long", "LONG: QQE bullish + Vol confirmation")
+alertcondition(short_entry, "RQK-QQE Short", "SHORT: QQE bearish + Vol confirmation")
+alertcondition(vol_bullish_div, "Bullish Vol Divergence", "Vol divergence bullish detected")
+alertcondition(vol_bearish_div, "Bearish Vol Divergence", "Vol divergence bearish detected")
