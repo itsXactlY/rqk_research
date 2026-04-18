@@ -24,7 +24,7 @@ rqk_weight(dist, h, alpha) =>
     // dist: distance (squared) from current point
     // h: bandwidth parameter
     // alpha: relative weighting parameter
-    pow(1 + dist / (2 * alpha * h * h), -alpha)
+    math.pow(1 + dist / (2 * alpha * h * h), -alpha)
 
 // ============== KERNEL REGRESSION ==============
 // Calculate RQK smoothed value
